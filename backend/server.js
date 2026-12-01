@@ -1,15 +1,26 @@
 const path = require('path');
-require('dotenv').config({ path: path.resolve(__dirname, '../.env') });
+const fs = require('fs');
+const rootEnv = path.resolve(__dirname, '../.env');
+const localEnv = path.resolve(__dirname, '.env');
+if (fs.existsSync(rootEnv)) {
+    require('dotenv').config({ path: rootEnv });
+} else if (fs.existsSync(localEnv)) {
+    require('dotenv').config({ path: localEnv });
+}
 
 const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
-const { GoogleGenAI } = require('@google/genai'); // <-- Import the SDK
+const { GoogleGenAI } = require('@google/genai');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
+const { connectDB } = require('./db');
+const User = require('./models/User');
+const Chat = require('./models/Chat');
 
 const app = express();
-const port = 3001;
+const port = process.env.PORT || 3001;
 const jwtSecret = process.env.JWT_SECRET || 'dev-change-me';
 
 // --- Gemini Setup ---
@@ -159,43 +170,28 @@ if (apiKeys.length === 0) {
         throw lastError || new Error('All Gemini API keys failed after retries.');
     }
 
-// --- In-memory Users & Chats (for local development) ---
-// In production, replace this with a real database.
-const users = new Map(); // key: username, value: { id, username, passwordHash, profile }
-const chatsByUser = new Map(); // key: userId, value: [{ id, title, messages: [{ role, text, createdAt }] }]
+const ALLOWED_PROFILE_FIELDS = [
+    'fullName',
+    'homeCity',
+    'homeCountry',
+    'homeAirport',
+    'preferredLanguages',
+    'travelInterests',
+    'travelStyle',
+    'budgetLevel',
+    'accessibilityNeeds',
+    'favouriteRegions',
+    'notes',
+];
 
-function getUserById(id) {
-    for (const user of users.values()) {
-        if (user.id === id) return user;
+function pickProfileFields(incoming = {}) {
+    const picked = {};
+    for (const key of ALLOWED_PROFILE_FIELDS) {
+        if (Object.prototype.hasOwnProperty.call(incoming, key)) {
+            picked[key] = incoming[key];
+        }
     }
-    return null;
-}
-
-function getUserChats(userId) {
-    if (!chatsByUser.has(userId)) {
-        chatsByUser.set(userId, []);
-    }
-    return chatsByUser.get(userId);
-}
-
-function findChat(userId, chatId) {
-    const chats = getUserChats(userId);
-    return chats.find((c) => c.id === chatId);
-}
-
-function createChat(userId, title, mode = 'cultural') {
-    const chats = getUserChats(userId);
-    const id = `chat_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const chat = {
-        id,
-        title: title || (mode === 'planner' ? 'Trip Planning' : 'New chat'),
-        mode: mode, // 'cultural' or 'planner'
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-        messages: [],
-    };
-    chats.unshift(chat);
-    return chat;
+    return picked;
 }
 
 // Import prompt templates
@@ -244,8 +240,37 @@ function sanitizeForTTS(text) {
 app.use(cors());
 app.use(express.json()); // Middleware to parse JSON body requests
 
+// --- Health Check Route (for Vercel / monitoring) ---
+app.get('/api/health', async (_req, res) => {
+    try {
+        await connectDB();
+        return res.json({
+            status: 'ok',
+            database: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
+            aiMode: apiKeys.length > 0 ? 'gemini' : 'offline-stub',
+        });
+    } catch (err) {
+        return res.status(503).json({
+            status: 'error',
+            database: 'disconnected',
+            error: err.message,
+        });
+    }
+});
+
+// --- Ensure DB Connection for Serverless & Express Routes ---
+app.use('/api', async (_req, res, next) => {
+    try {
+        await connectDB();
+        next();
+    } catch (err) {
+        console.error('Database connection error:', err.message);
+        res.status(503).json({ error: 'Database service unavailable.' });
+    }
+});
+
 // --- Auth Middleware ---
-function authMiddleware(req, res, next) {
+async function authMiddleware(req, res, next) {
     const authHeader = req.headers.authorization || '';
     const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
 
@@ -255,11 +280,14 @@ function authMiddleware(req, res, next) {
 
     try {
         const payload = jwt.verify(token, jwtSecret);
-        const user = getUserById(payload.id);
+        if (!payload.id || !mongoose.isValidObjectId(payload.id)) {
+            return res.status(401).json({ error: 'Invalid or expired token.' });
+        }
+        const user = await User.findById(payload.id).select('_id username');
         if (!user) {
             return res.status(401).json({ error: 'Account no longer exists.' });
         }
-        req.user = { id: user.id, username: user.username };
+        req.user = { id: user._id.toString(), username: user.username };
         next();
     } catch (err) {
         return res.status(401).json({ error: 'Invalid or expired token.' });
@@ -274,38 +302,30 @@ app.post('/api/auth/register', async (req, res) => {
         return res.status(400).json({ error: 'Username and password are required.' });
     }
 
-    const normalizedUsername = String(username).toLowerCase();
-
-    if (users.has(normalizedUsername)) {
-        return res.status(409).json({ error: 'An account with this username already exists.' });
+    const normalizedUsername = String(username).trim().toLowerCase();
+    if (!normalizedUsername) {
+        return res.status(400).json({ error: 'Username and password are required.' });
     }
 
     try {
+        const existing = await User.findOne({ username: normalizedUsername }).select('_id');
+        if (existing) {
+            return res.status(409).json({ error: 'An account with this username already exists.' });
+        }
+
         const passwordHash = await bcrypt.hash(password, 10);
-        const id = `user_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        const user = {
-            id,
+        const user = await User.create({
             username: normalizedUsername,
             passwordHash,
-            profile: {
-                fullName: '',
-                homeCity: '',
-                homeCountry: '',
-                homeAirport: '',
-                preferredLanguages: [],
-                travelInterests: '',
-                travelStyle: '',
-                budgetLevel: '',
-                accessibilityNeeds: '',
-                favouriteRegions: '',
-                notes: '',
-            },
-        };
-        users.set(normalizedUsername, user);
+        });
 
-        const token = jwt.sign({ id: user.id, username: user.username }, jwtSecret, { expiresIn: '7d' });
-        return res.json({ token, user: { id: user.id, username: user.username } });
+        const userId = user._id.toString();
+        const token = jwt.sign({ id: userId, username: user.username }, jwtSecret, { expiresIn: '7d' });
+        return res.json({ token, user: { id: userId, username: user.username } });
     } catch (err) {
+        if (err && err.code === 11000) {
+            return res.status(409).json({ error: 'An account with this username already exists.' });
+        }
         console.error('Register error:', err);
         return res.status(500).json({ error: 'Failed to create account.' });
     }
@@ -318,20 +338,26 @@ app.post('/api/auth/login', async (req, res) => {
         return res.status(400).json({ error: 'Username and password are required.' });
     }
 
-    const normalizedUsername = String(username).toLowerCase();
-    const user = users.get(normalizedUsername);
+    try {
+        const normalizedUsername = String(username).trim().toLowerCase();
+        const user = await User.findOne({ username: normalizedUsername });
 
-    if (!user) {
-        return res.status(401).json({ error: 'Invalid username or password.' });
+        if (!user) {
+            return res.status(401).json({ error: 'Invalid username or password.' });
+        }
+
+        const passwordOk = await bcrypt.compare(password, user.passwordHash);
+        if (!passwordOk) {
+            return res.status(401).json({ error: 'Invalid username or password.' });
+        }
+
+        const userId = user._id.toString();
+        const token = jwt.sign({ id: userId, username: user.username }, jwtSecret, { expiresIn: '7d' });
+        return res.json({ token, user: { id: userId, username: user.username } });
+    } catch (err) {
+        console.error('Login error:', err);
+        return res.status(500).json({ error: 'Failed to authenticate.' });
     }
-
-    const passwordOk = await bcrypt.compare(password, user.passwordHash);
-    if (!passwordOk) {
-        return res.status(401).json({ error: 'Invalid username or password.' });
-    }
-
-    const token = jwt.sign({ id: user.id, username: user.username }, jwtSecret, { expiresIn: '7d' });
-    return res.json({ token, user: { id: user.id, username: user.username } });
 });
 
 app.get('/api/auth/me', authMiddleware, (req, res) => {
@@ -339,89 +365,151 @@ app.get('/api/auth/me', authMiddleware, (req, res) => {
 });
 
 // --- Profile Routes ---
-app.get('/api/profile', authMiddleware, (req, res) => {
-    const user = getUserById(req.user.id);
-    if (!user) {
-        return res.status(404).json({ error: 'User not found.' });
+app.get('/api/profile', authMiddleware, async (req, res) => {
+    try {
+        const user = await User.findById(req.user.id).select('username profile');
+        if (!user) {
+            return res.status(404).json({ error: 'User not found.' });
+        }
+        res.json({ username: user.username, profile: user.profile || {} });
+    } catch (err) {
+        console.error('Get profile error:', err);
+        res.status(500).json({ error: 'Failed to load profile.' });
     }
-    res.json({ username: user.username, profile: user.profile || {} });
 });
 
-app.put('/api/profile', authMiddleware, (req, res) => {
-    const user = getUserById(req.user.id);
-    if (!user) {
-        return res.status(404).json({ error: 'User not found.' });
+app.put('/api/profile', authMiddleware, async (req, res) => {
+    try {
+        const incoming = req.body && req.body.profile ? pickProfileFields(req.body.profile) : {};
+        const user = await User.findById(req.user.id);
+        if (!user) {
+            return res.status(404).json({ error: 'User not found.' });
+        }
+        const currentProfile = user.profile ? user.profile.toObject() : {};
+        user.profile = {
+            ...currentProfile,
+            ...incoming,
+        };
+        await user.save();
+        res.json({ username: user.username, profile: user.profile });
+    } catch (err) {
+        console.error('Update profile error:', err);
+        res.status(500).json({ error: 'Failed to update profile.' });
     }
-    const incoming = req.body && req.body.profile ? req.body.profile : {};
-    user.profile = {
-        ...(user.profile || {}),
-        ...incoming,
-    };
-    res.json({ username: user.username, profile: user.profile });
 });
 
 // Delete account and all associated chats
-app.delete('/api/account', authMiddleware, (req, res) => {
-    const user = getUserById(req.user.id);
-    if (!user) {
-        return res.status(404).json({ error: 'User not found.' });
+app.delete('/api/account', authMiddleware, async (req, res) => {
+    try {
+        const user = await User.findByIdAndDelete(req.user.id);
+        if (!user) {
+            return res.status(404).json({ error: 'User not found.' });
+        }
+        await Chat.deleteMany({ userId: req.user.id });
+        res.json({ message: 'Account and all chats deleted.' });
+    } catch (err) {
+        console.error('Delete account error:', err);
+        res.status(500).json({ error: 'Failed to delete account.' });
     }
-    users.delete(user.username);
-    chatsByUser.delete(user.id);
-    res.json({ message: 'Account and all chats deleted.' });
 });
 
 // --- Chat Management Routes (per-user) ---
-app.get('/api/chats', authMiddleware, (req, res) => {
-    const chats = getUserChats(req.user.id).map((c) => ({
-        id: c.id,
-        title: c.title,
-        mode: c.mode || 'cultural', // Include mode field
-        createdAt: c.createdAt,
-        updatedAt: c.updatedAt,
-    }));
-    res.json({ chats });
+app.get('/api/chats', authMiddleware, async (req, res) => {
+    try {
+        const docs = await Chat.find({ userId: req.user.id })
+            .select('_id title mode createdAt updatedAt')
+            .sort({ updatedAt: -1 });
+        const chats = docs.map((c) => ({
+            id: c._id.toString(),
+            title: c.title,
+            mode: c.mode || 'cultural',
+            createdAt: c.createdAt,
+            updatedAt: c.updatedAt,
+        }));
+        res.json({ chats });
+    } catch (err) {
+        console.error('List chats error:', err);
+        res.status(500).json({ error: 'Failed to load chats.' });
+    }
 });
 
-app.post('/api/chats', authMiddleware, (req, res) => {
-    const { title, mode } = req.body || {};
-    const chat = createChat(req.user.id, title, mode);
-    res.status(201).json({ chat });
+app.post('/api/chats', authMiddleware, async (req, res) => {
+    try {
+        const { title, mode } = req.body || {};
+        const chatMode = mode === 'planner' ? 'planner' : 'cultural';
+        const chat = await Chat.create({
+            userId: req.user.id,
+            title: (typeof title === 'string' && title.trim())
+                ? title.trim().slice(0, 80)
+                : (chatMode === 'planner' ? 'Trip Planning' : 'New chat'),
+            mode: chatMode,
+        });
+        res.status(201).json({ chat: chat.toJSON() });
+    } catch (err) {
+        console.error('Create chat error:', err);
+        res.status(500).json({ error: 'Failed to create chat.' });
+    }
 });
 
-app.get('/api/chats/:chatId', authMiddleware, (req, res) => {
+app.get('/api/chats/:chatId', authMiddleware, async (req, res) => {
     const { chatId } = req.params;
-    const chat = findChat(req.user.id, chatId);
-    if (!chat) {
+    if (!mongoose.isValidObjectId(chatId)) {
         return res.status(404).json({ error: 'Chat not found.' });
     }
-    res.json({ chat });
+    try {
+        const chat = await Chat.findOne({ _id: chatId, userId: req.user.id });
+        if (!chat) {
+            return res.status(404).json({ error: 'Chat not found.' });
+        }
+        res.json({ chat: chat.toJSON() });
+    } catch (err) {
+        console.error('Get chat error:', err);
+        res.status(500).json({ error: 'Failed to load chat.' });
+    }
 });
 
-app.delete('/api/chats/:chatId', authMiddleware, (req, res) => {
+app.delete('/api/chats/:chatId', authMiddleware, async (req, res) => {
     const { chatId } = req.params;
-    const chats = getUserChats(req.user.id);
-    const index = chats.findIndex((c) => c.id === chatId);
-    if (index === -1) {
+    if (!mongoose.isValidObjectId(chatId)) {
         return res.status(404).json({ error: 'Chat not found.' });
     }
-    chats.splice(index, 1);
-    res.json({ message: 'Chat deleted.' });
+    try {
+        const deleted = await Chat.findOneAndDelete({ _id: chatId, userId: req.user.id });
+        if (!deleted) {
+            return res.status(404).json({ error: 'Chat not found.' });
+        }
+        res.json({ message: 'Chat deleted.' });
+    } catch (err) {
+        console.error('Delete chat error:', err);
+        res.status(500).json({ error: 'Failed to delete chat.' });
+    }
 });
 
 // Update chat metadata (e.g. title)
-app.patch('/api/chats/:chatId', authMiddleware, (req, res) => {
+app.patch('/api/chats/:chatId', authMiddleware, async (req, res) => {
     const { chatId } = req.params;
     const { title } = req.body || {};
-    const chat = findChat(req.user.id, chatId);
-    if (!chat) {
+    if (!mongoose.isValidObjectId(chatId)) {
         return res.status(404).json({ error: 'Chat not found.' });
     }
-    if (typeof title === 'string' && title.trim()) {
-        chat.title = title.trim().slice(0, 80);
-        chat.updatedAt = new Date().toISOString();
+    try {
+        const update = {};
+        if (typeof title === 'string' && title.trim()) {
+            update.title = title.trim().slice(0, 80);
+        }
+        const chat = await Chat.findOneAndUpdate(
+            { _id: chatId, userId: req.user.id },
+            { $set: update },
+            { returnDocument: 'after' }
+        );
+        if (!chat) {
+            return res.status(404).json({ error: 'Chat not found.' });
+        }
+        res.json({ chat: chat.toJSON() });
+    } catch (err) {
+        console.error('Update chat error:', err);
+        res.status(500).json({ error: 'Failed to update chat.' });
     }
-    res.json({ chat });
 });
 
 // --- Chat Completion Route ---
@@ -435,9 +523,12 @@ app.post('/api/chat', authMiddleware, async (req, res) => {
     if (!chatId) {
         return res.status(400).json({ error: 'chatId is required.' });
     }
+    if (!mongoose.isValidObjectId(chatId)) {
+        return res.status(404).json({ error: 'Chat not found.' });
+    }
 
     try {
-        const chat = findChat(req.user.id, chatId);
+        const chat = await Chat.findOne({ _id: chatId, userId: req.user.id });
         if (!chat) {
             return res.status(404).json({ error: 'Chat not found.' });
         }
@@ -457,7 +548,8 @@ app.post('/api/chat', authMiddleware, async (req, res) => {
         ];
 
         // Get user profile for planner mode
-        const userProfile = getUserById(req.user.id)?.profile || {};
+        const userDoc = await User.findById(req.user.id).select('profile');
+        const userProfile = userDoc?.profile?.toObject ? userDoc.profile.toObject() : (userDoc?.profile || {});
 
         // Select system instruction based on chat mode
         const chatMode = chat.mode || 'cultural';
@@ -526,22 +618,24 @@ app.post('/api/chat', authMiddleware, async (req, res) => {
 
         // Store user message and response in chat
         // NOTE: We store the ORIGINAL user message without the RAG context to keep history clean
+        const now = new Date();
         chat.messages.push(
-            { role: 'user', text: userMessage, createdAt: new Date().toISOString() },
-            { role: 'ai', text: textResponse, createdAt: new Date().toISOString() }
+            { role: 'user', text: userMessage, createdAt: now },
+            { role: 'ai', text: textResponse, createdAt: now }
         );
-        chat.updatedAt = new Date().toISOString();
 
         // Keep history to last 20 exchanges (40 messages) to avoid token overflow
         if (chat.messages.length > 40) {
             chat.messages.splice(0, chat.messages.length - 40);
         }
 
+        await chat.save();
+
         // Send the response back to the frontend
         res.json({
             response: textResponse,
             ttsText: sanitizeForTTS(textResponse),
-            chatId: chat.id,
+            chatId: chat._id.toString(),
             // Placeholder values for future audio/lip-sync integration
             audioUrl: '',
             visemes: []
@@ -554,9 +648,17 @@ app.post('/api/chat', authMiddleware, async (req, res) => {
 });
 
 if (require.main === module) {
-    app.listen(port, () => {
-        console.log(`Cultura Backend listening at http://localhost:${port}`);
-    });
+    connectDB()
+        .then(() => {
+            console.log('Connected to MongoDB');
+            app.listen(port, () => {
+                console.log(`Cultura Backend listening at http://localhost:${port}`);
+            });
+        })
+        .catch((err) => {
+            console.error('Failed to connect to MongoDB on startup:', err.message);
+            process.exit(1);
+        });
 }
 
 module.exports = app;

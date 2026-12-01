@@ -77,6 +77,7 @@ export default function ChatPage() {
   const currentAudioRef = useRef(null);
   const mediaRecorderRef = useRef(null);
   const audioChunksRef = useRef([]);
+  const speechRequestIdRef = useRef(0);
 
   // ── Derived ─────────────────────────────────────────────────────────────────
   const totalTurns = chatHistory.length;
@@ -129,6 +130,7 @@ export default function ChatPage() {
 
   const speak = useCallback(
     async (text) => {
+      const requestId = ++speechRequestIdRef.current;
       if (!TTS_BASE) { speakWithBrowserTTS(text); return; }
       try {
         const ttsResponse = await fetch(`${TTS_BASE}/api/generate-tts`, {
@@ -136,8 +138,10 @@ export default function ChatPage() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ text }),
         });
-        if (!ttsResponse.ok) throw new Error('Piper TTS server error');
+        if (speechRequestIdRef.current !== requestId) return;
+        if (!ttsResponse.ok) throw new Error('TTS server error');
         const ttsData = await ttsResponse.json();
+        if (speechRequestIdRef.current !== requestId) return;
         if (ttsData.status === 'success' && ttsData.audio_base64) {
           try {
             const binaryString = atob(ttsData.audio_base64);
@@ -146,20 +150,56 @@ export default function ChatPage() {
             const audioBlob = new Blob([audioArray], { type: ttsData.mime_type || 'audio/wav' });
             const audioUrl = URL.createObjectURL(audioBlob);
             const audio = new Audio(audioUrl);
-            audio.onplay = () => { currentAudioRef.current = audio; setIsTalking(true); };
-            audio.onended = () => { setIsTalking(false); currentAudioRef.current = null; URL.revokeObjectURL(audioUrl); };
-            audio.onerror = () => { setIsTalking(false); currentAudioRef.current = null; URL.revokeObjectURL(audioUrl); speakWithBrowserTTS(text); };
-            audio.play().catch(() => { setIsTalking(false); currentAudioRef.current = null; URL.revokeObjectURL(audioUrl); speakWithBrowserTTS(text); });
-          } catch { speakWithBrowserTTS(text); }
+            audio.onplay = () => {
+              if (speechRequestIdRef.current !== requestId) {
+                audio.pause();
+                return;
+              }
+              currentAudioRef.current = audio;
+              setIsTalking(true);
+            };
+            audio.onended = () => {
+              if (speechRequestIdRef.current === requestId) {
+                setIsTalking(false);
+              }
+              currentAudioRef.current = null;
+              URL.revokeObjectURL(audioUrl);
+            };
+            audio.onerror = () => {
+              currentAudioRef.current = null;
+              URL.revokeObjectURL(audioUrl);
+              if (speechRequestIdRef.current === requestId) {
+                speakWithBrowserTTS(text);
+              }
+            };
+            audio.play().catch(() => {
+              currentAudioRef.current = null;
+              URL.revokeObjectURL(audioUrl);
+              if (speechRequestIdRef.current === requestId) {
+                speakWithBrowserTTS(text);
+              }
+            });
+          } catch {
+            if (speechRequestIdRef.current === requestId) {
+              speakWithBrowserTTS(text);
+            }
+          }
         } else {
+          if (speechRequestIdRef.current === requestId) {
+            speakWithBrowserTTS(text);
+          }
+        }
+      } catch {
+        if (speechRequestIdRef.current === requestId) {
           speakWithBrowserTTS(text);
         }
-      } catch { speakWithBrowserTTS(text); }
+      }
     },
     [TTS_BASE, speakWithBrowserTTS]
   );
 
   const handleStopSpeaking = () => {
+    speechRequestIdRef.current++;
     try { if ('speechSynthesis' in window) window.speechSynthesis.cancel(); } catch { /* ignore */ }
     if (currentAudioRef.current) {
       try { currentAudioRef.current.pause(); currentAudioRef.current.currentTime = 0; } catch { /* ignore */ }
@@ -315,7 +355,12 @@ export default function ChatPage() {
         body: JSON.stringify({ message: userMessage, chatId: activeChatId }),
       });
       if (!response.ok) {
-        setChatHistory((prev) => [...prev, { role: 'ai', text: 'Error: Could not reach the Cultura Backend server.' }]);
+        let errMsg = 'Error: Could not reach the Cultura Backend server.';
+        try {
+          const errData = await response.json();
+          if (errData?.error) errMsg = `Error: ${errData.error}`;
+        } catch { /* ignore JSON parse error */ }
+        setChatHistory((prev) => [...prev, { role: 'ai', text: errMsg }]);
         throw new Error(`HTTP error! status: ${response.status}`);
       }
       const data = await response.json();
@@ -541,8 +586,9 @@ export default function ChatPage() {
                     try {
                       const res = await fetch(`${API_BASE}/api/chats/${activeChatId}`, { method: 'DELETE', headers: authHeaders });
                       if (res.ok) {
-                        setChats((prev) => prev.filter((c) => c.id !== activeChatId));
-                        setActiveChatId((prev) => { const rem = chats.filter((c) => c.id !== prev); return rem[0]?.id || null; });
+                        const remaining = chats.filter((c) => c.id !== activeChatId);
+                        setChats(remaining);
+                        setActiveChatId(remaining[0]?.id || null);
                         setChatHistory([]);
                       }
                     } catch (err) { console.error('Failed to delete chat', err); }

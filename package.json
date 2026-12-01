@@ -4,11 +4,12 @@
   "private": true,
   "type": "commonjs",
   "engines": {
-    "node": "18.x"
+    "node": ">=18.x"
   },
   "scripts": {
     "build": "cd frontend && npm run build",
     "start": "node backend/server.js",
+    "test": "npm run test --prefix backend && npm run lint --prefix frontend && npm run build --prefix frontend",
     "dev": "concurrently \"cd frontend && npm run dev\" \"cd backend && nodemon server.js\""
   },
   "dependencies": {
@@ -20,7 +21,8 @@
     "cors": "^2.8.5",
     "dotenv": "^17.2.3",
     "express": "^5.1.0",
-    "jsonwebtoken": "^9.0.2"
+    "jsonwebtoken": "^9.0.2",
+    "mongoose": "^9.13.1"
   },
   "devDependencies": {
     "concurrently": "^8.0.1",

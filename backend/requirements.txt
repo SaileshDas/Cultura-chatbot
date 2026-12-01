@@ -2,3 +2,5 @@ Flask
 Flask-Cors
 edge-tts
 faster-whisper
+av>=11,<15
+
